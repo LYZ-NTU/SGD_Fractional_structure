@@ -1,0 +1,405 @@
+import numpy as np
+import pandas as pd
+import os
+import zipfile
+import requests
+from sklearn.model_selection import train_test_split, KFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error, mean_absolute_percentage_error
+import matplotlib.pyplot as plt
+import time
+import math
+from scipy.special import gamma
+import warnings
+from scipy import stats
+
+# ==================== PARAMETER CONFIGURATION ====================
+INPUT_SIZE = 12  # 空气质量数据集特征数
+HIDDEN_SIZE = 16  # 增加隐藏层节点数
+OUTPUT_SIZE = 1  # 预测目标
+
+LEARNING_RATE = 0.003  # 调整学习率
+EPSILON = 1e-8
+EPOCHS = 600  # 增加训练轮次
+BATCH_SIZE = 16
+VERBOSE = 100
+
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
+FRACTIONAL_ORDER = 0.9  # 调整分数阶阶数
+N_FOLDS = 5  # 五折交叉验证
+
+
+# ==================== 自动下载数据集 ====================
+def download_and_extract_air_quality_data():
+    """下载并解压UCI空气质量数据集"""
+    url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00360/AirQualityUCI.zip"
+    zip_path = "AirQualityUCI.zip"
+    extract_dir = "AirQualityUCI"
+    csv_path = os.path.join(extract_dir, "AirQualityUCI.csv")
+
+    # 如果数据已存在，直接返回路径
+    if os.path.exists(csv_path):
+        print("数据集已存在，直接加载...")
+        return csv_path
+
+    # 创建目录
+    os.makedirs(extract_dir, exist_ok=True)
+
+    # 下载数据集
+    print("正在下载空气质量数据集...")
+    try:
+        response = requests.get(url, stream=True)
+        with open(zip_path, 'wb') as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        print("下载完成")
+    except Exception as e:
+        raise RuntimeError(f"下载数据集失败: {e}")
+
+    # 解压文件
+    print("解压数据集...")
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            zip_ref.extractall(extract_dir)
+        print("解压完成")
+    except Exception as e:
+        raise RuntimeError(f"解压数据集失败: {e}")
+
+    # 删除zip文件
+    os.remove(zip_path)
+
+    return csv_path
+
+# ==================== 数据预处理 ====================
+def preprocess_air_quality_data():
+    """改进的空气质量数据预处理函数"""
+    print("加载并预处理数据...")
+
+    try:
+        # 下载数据
+        data_path = download_and_extract_air_quality_data()
+        # 加载数据，处理欧洲格式的小数点
+        data = pd.read_csv(data_path, sep=';', decimal=',')
+    except Exception as e:
+        raise RuntimeError(f"数据加载失败: {e}")
+
+    # 数据清洗
+    # 1. 处理日期时间列
+    data['Date'] = pd.to_datetime(data['Date'], format='%d/%m/%Y', errors='coerce')
+    data['Time'] = pd.to_datetime(data['Time'], format='%H.%M.%S', errors='coerce').dt.time
+
+    # 删除包含NaT的行（无效的日期时间）
+    data = data.dropna(subset=['Date', 'Time'])
+
+    # 创建DateTime列
+    data['DateTime'] = pd.to_datetime(
+        data['Date'].astype(str) + ' ' + data['Time'].astype(str),
+        errors='coerce'
+    )
+
+    # 再次删除无效的DateTime行
+    data = data.dropna(subset=['DateTime'])
+
+    # 2. 处理缺失值（-200表示缺失值）
+    data.replace(-200, np.nan, inplace=True)
+
+    # 3. 选择特征和目标变量
+    features = ['PT08.S1(CO)', 'NMHC(GT)', 'C6H6(GT)',
+                'PT08.S2(NMHC)', 'NOx(GT)', 'PT08.S3(NOx)',
+                'NO2(GT)', 'PT08.S4(NO2)', 'PT08.S5(O3)', 'T', 'RH', 'AH']
+    target = 'CO(GT)'
+
+    # 确保所有特征都存在
+    available_features = [f for f in features if f in data.columns]
+    if len(available_features) < INPUT_SIZE:
+        print(f"警告: 可用特征数({len(available_features)})小于输入尺寸({INPUT_SIZE})")
+        # 使用所有可用特征
+        available_features = [col for col in data.columns if col not in ['Date', 'Time', 'DateTime'] and col != target]
+        available_features = available_features[:INPUT_SIZE]
+
+    # 删除包含缺失值的行
+    data = data.dropna(subset=available_features + [target])
+
+    X = data[available_features].values
+    y = data[target].values.reshape(-1, 1)
+
+    print(f"数据形状: X={X.shape}, y={y.shape}")
+    print(f"使用的特征: {available_features}")
+    return X, y
+
+
+# ==================== ACTIVATION FUNCTIONS ====================
+def tanh(x):
+    """Tanh激活函数"""
+    return np.tanh(x)
+
+
+def tanh_derivative(x):
+    """Tanh导函数"""
+    return 1 - np.tanh(x) ** 2
+
+# ==================== BASE BPNN MODEL ====================
+class BaseBPNN:
+    """标准BP神经网络 + SGD"""
+
+    def __init__(self, input_size, hidden_size, output_size, learning_rate=LEARNING_RATE):
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+        self.output_size = output_size
+        self.learning_rate = learning_rate
+        self.init_weights()
+
+    def init_weights(self):
+        """权重初始化"""
+        limit1 = np.sqrt(6 / (self.input_size + self.hidden_size))
+        limit2 = np.sqrt(6 / (self.hidden_size + self.output_size))
+
+        self.W1 = np.random.uniform(-limit1, limit1, (self.input_size, self.hidden_size))
+        self.b1 = np.zeros((1, self.hidden_size))
+        self.W2 = np.random.uniform(-limit2, limit2, (self.hidden_size, self.output_size))
+        self.b2 = np.zeros((1, self.output_size))
+
+        self.a0 = None
+        self.z1 = None
+        self.a1 = None
+        self.z2 = None
+        self.a2 = None
+
+    def forward(self, X):
+        """前向传播"""
+        self.a0 = X
+        self.z1 = np.dot(self.a0, self.W1) + self.b1
+        self.a1 = tanh(self.z1)
+        self.z2 = np.dot(self.a1, self.W2) + self.b2
+        self.a2 = self.z2
+        return self.a2
+
+    def compute_loss(self, y_true, y_pred):
+        """计算均方误差损失"""
+        return np.mean((y_true - y_pred) ** 2)
+
+    def backward(self, X, y, y_pred):
+        """反向传播计算梯度"""
+        m = X.shape[0]
+        delta2 = (y_pred - y) / m
+        delta1 = np.dot(delta2, self.W2.T) * tanh_derivative(self.z1)
+
+        dW2 = np.dot(self.a1.T, delta2)
+        db2 = np.sum(delta2, axis=0, keepdims=True)
+        dW1 = np.dot(self.a0.T, delta1)
+        db1 = np.sum(delta1, axis=0, keepdims=True)
+
+        return dW1, db1, dW2, db2
+
+    def update_parameters(self, dW1, db1, dW2, db2, lr=None):
+        """更新参数"""
+        if lr is None:
+            lr = self.learning_rate
+
+        self.W1 -= lr * dW1
+        self.b1 -= lr * db1
+        self.W2 -= lr * dW2
+        self.b2 -= lr * db2
+
+    def train(self, X_train, y_train, X_val=None, y_val=None,
+              epochs=EPOCHS, batch_size=BATCH_SIZE, verbose=VERBOSE):
+        """训练模型"""
+        n_samples = X_train.shape[0]
+        train_losses = []
+        val_losses = [] if X_val is not None else None
+        epoch_metrics = {'mse': [], 'rmse': [], 'mae': [], 'mape': [], 'r2': []}
+
+        for epoch in range(epochs):
+            indices = np.random.permutation(n_samples)
+            X_shuffled = X_train[indices]
+            y_shuffled = y_train[indices]
+
+            epoch_loss = 0
+            batch_count = 0
+
+            for i in range(0, n_samples, batch_size):
+                X_batch = X_shuffled[i:i + batch_size]
+                y_batch = y_shuffled[i:i + batch_size]
+
+                y_pred = self.forward(X_batch)
+                batch_loss = self.compute_loss(y_batch, y_pred)
+                epoch_loss += batch_loss * X_batch.shape[0]
+                batch_count += 1
+
+                dW1, db1, dW2, db2 = self.backward(X_batch, y_batch, y_pred)
+                self.update_parameters(dW1, db1, dW2, db2)
+
+            avg_epoch_loss = epoch_loss / n_samples
+            train_losses.append(avg_epoch_loss)
+
+            if X_val is not None and y_val is not None:
+                y_val_pred = self.forward(X_val)
+                val_loss = self.compute_loss(y_val, y_val_pred)
+                val_losses.append(val_loss)
+
+                mse = val_loss
+                rmse = np.sqrt(mse)
+                mae = mean_absolute_error(y_val, y_val_pred)
+                mape = mean_absolute_percentage_error(y_val, y_val_pred) * 100
+                r2 = r2_score(y_val, y_val_pred)
+
+                epoch_metrics['mse'].append(mse)
+                epoch_metrics['rmse'].append(rmse)
+                epoch_metrics['mae'].append(mae)
+                epoch_metrics['mape'].append(mape)
+                epoch_metrics['r2'].append(r2)
+
+            if verbose and (epoch + 1) % verbose == 0:
+                if val_losses is not None:
+                    print(
+                        f"Epoch {epoch + 1}/{epochs}, Train Loss: {avg_epoch_loss:.6f}, Val Loss: {val_losses[-1]:.6f}")
+                else:
+                    print(f"Epoch {epoch + 1}/{epochs}, Train Loss: {avg_epoch_loss:.6f}")
+
+        return train_losses, val_losses, epoch_metrics
+# ==================== TFBP WITH TFSGD (Algorithm 3) ====================
+class TFBPSGD(BaseBPNN):
+    """TFBP with TFSGD (基于Caputo分数阶导数的双分数阶SGD)"""
+
+    def __init__(self, input_size, hidden_size, output_size,
+                 learning_rate=LEARNING_RATE, t=FRACTIONAL_ORDER):
+        super().__init__(input_size, hidden_size, output_size, learning_rate)
+        self.t = t
+
+    def backward(self, X, y, y_pred):
+        """TFBP反向传播"""
+        m = X.shape[0]
+        delta2 = (y_pred - y) / m
+
+        m1_min = np.min(self.W1)
+        m2_min = np.min(self.W2)
+        c_min = min(m1_min, m2_min)
+
+        m1_max = np.max(self.W1)
+        m2_max = np.max(self.W2)
+        c_max = max(m1_max, m2_max)
+
+        delta1 = np.dot(delta2, self.W2.T) * tanh_derivative(self.z1)
+
+        gamma_term = gamma(1 - self.t)
+        sin_term = 2 * np.sin(self.t * np.pi / 2)
+        denom = gamma_term * (1 - self.t) * sin_term
+
+        W1_left = self.W1 - c_min
+        W1_left = np.where(W1_left > 0, W1_left, EPSILON)
+        W1_right = c_max - self.W1
+        W1_right = np.where(W1_right > 0, W1_right, EPSILON)
+        W1_combined = (W1_left ** (1 - self.t) + W1_right ** (1 - self.t))
+        dW1 = np.dot(self.a0.T, delta1) * W1_combined / denom
+
+        W2_left = self.W2 - c_min
+        W2_left = np.where(W2_left > 0, W2_left, EPSILON)
+        W2_right = c_max - self.W2
+        W2_right = np.where(W2_right > 0, W2_right, EPSILON)
+        W2_combined = (W2_left ** (1 - self.t) + W2_right ** (1 - self.t))
+        dW2 = np.dot(self.a1.T, delta2) * W2_combined / denom
+
+        db1 = np.mean(delta1, axis=0, keepdims=True)
+        db2 = np.mean(delta2, axis=0, keepdims=True)
+
+        return dW1, db1, dW2, db2
+
+# ==================== 交叉验证函数 ====================
+def cross_validation_evaluation(models_dict, X, y, n_folds=N_FOLDS, epochs=EPOCHS, batch_size=BATCH_SIZE):
+    """执行五折交叉验证"""
+    kf = KFold(n_splits=n_folds, shuffle=True, random_state=RANDOM_STATE)
+
+    # 存储每个模型在每个fold的结果
+    cv_results = {}
+
+    for model_name in models_dict.keys():
+        cv_results[model_name] = {
+            'train_losses': [],  # 每个fold的训练损失
+            'val_losses': [],  # 每个fold的验证损失
+            'test_losses': [],  # 每个fold的测试损失
+            'test_r2': [],  # 每个fold的测试R²
+            'epoch_metrics': []  # 每个fold的epoch指标
+        }
+
+    fold_num = 1
+    for train_val_idx, test_idx in kf.split(X):
+        print(f"\n{'=' * 60}")
+        print(f"Fold {fold_num}/{n_folds}")
+        print(f"{'=' * 60}")
+
+        # 分割数据
+        X_train_val, X_test = X[train_val_idx], X[test_idx]
+        y_train_val, y_test = y[train_val_idx], y[test_idx]
+
+        # 标准化
+        scaler = StandardScaler()
+        X_train_val_scaled = scaler.fit_transform(X_train_val)
+        X_test_scaled = scaler.transform(X_test)
+
+        # 分割训练集和验证集
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_train_val_scaled, y_train_val, test_size=0.1, random_state=RANDOM_STATE
+        )
+
+        # 训练每个模型
+        for model_name, model_class in models_dict.items():
+            print(f"\nTraining {model_name} on Fold {fold_num}...")
+
+            # 创建新模型实例
+            if model_name == 'BP':
+                model = BasicSGD(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, learning_rate=LEARNING_RATE)
+            elif model_name == 'LFBP':
+                model = LFBPSGD(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, learning_rate=LEARNING_RATE, t=FRACTIONAL_ORDER)
+            elif model_name == 'RFBP':
+                model = RFBPSGD(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, learning_rate=LEARNING_RATE, t=FRACTIONAL_ORDER)
+            elif model_name == 'TFBP':
+                model = TFBPSGD(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, learning_rate=LEARNING_RATE, t=FRACTIONAL_ORDER)
+
+            # 训练模型
+            train_losses, val_losses, epoch_metrics = model.train(
+                X_train, y_train, X_val, y_val, epochs=epochs, batch_size=batch_size, verbose=0
+            )
+
+            # 测试模型
+            y_test_pred = model.forward(X_test_scaled)
+            test_loss = model.compute_loss(y_test, y_test_pred)
+            test_r2 = r2_score(y_test, y_test_pred)
+
+            # 存储结果
+            cv_results[model_name]['train_losses'].append(train_losses)
+            cv_results[model_name]['val_losses'].append(val_losses)
+            cv_results[model_name]['test_losses'].append(test_loss)
+            cv_results[model_name]['test_r2'].append(test_r2)
+            cv_results[model_name]['epoch_metrics'].append(epoch_metrics)
+
+            print(f"{model_name} - Fold {fold_num}: Test Loss = {test_loss:.6f}, R² = {test_r2:.6f}")
+
+        fold_num += 1
+
+    return cv_results
+
+
+def calculate_statistics(cv_results):
+    """计算交叉验证的统计指标"""
+    stats_results = {}
+
+    for model_name, results in cv_results.items():
+        # 计算测试损失和R²的统计量
+        test_losses = np.array(results['test_losses'])
+        test_r2 = np.array(results['test_r2'])
+
+        stats_results[model_name] = {
+            'test_loss_mean': np.mean(test_losses),
+            'test_loss_std': np.std(test_losses),
+            'test_loss_ci': stats.t.interval(0.95, len(test_losses) - 1,
+                                             loc=np.mean(test_losses),
+                                             scale=stats.sem(test_losses)),
+            'r2_mean': np.mean(test_r2),
+            'r2_std': np.std(test_r2),
+            'r2_ci': stats.t.interval(0.95, len(test_r2) - 1,
+                                      loc=np.mean(test_r2),
+                                      scale=stats.sem(test_r2))
+        }
+
+    return stats_results
